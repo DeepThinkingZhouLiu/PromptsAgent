@@ -1,0 +1,12 @@
+[project]
+name = "promptagent"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "gradio>=5.44.1",
+    "httpx>=0.28.1",
+    "requests>=2.32.5",
+    "streamlit>=1.49.1",
+]
