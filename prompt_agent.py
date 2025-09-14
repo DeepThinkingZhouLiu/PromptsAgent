@@ -1,4 +1,7 @@
 from memory_service import Memory, MemoryClient
+from typing import Union
+from pydantic import BaseModel, Field
+from typing import Optional, Dict, List
 import asyncio
 import re
 import json
@@ -6,6 +9,30 @@ import json
 API_KEY = "YOUR-API-KEY"
 BASE_URL = "http://api.example.com/v1/chat/completions"
 MODEL_NAME = "gpt-4o"
+
+class OutputFormat(BaseModel):
+    name: str = Field(..., min_length=1, description="格式名称，如 JSON/XML/自定义")
+    description: str = Field(default="", description="格式的简要描述/补充说明")
+    details: str = Field(default="", description="更详细的格式要求/说明")
+
+
+class OutputFormatRegistry:
+    _registry: Dict[str, OutputFormat] = {}
+
+    @classmethod
+    def register(cls, fmt: OutputFormat) -> None:
+        key = (fmt.name or "").strip()
+        if key:
+            cls._registry[key] = fmt
+
+    @classmethod
+    def get(cls, name: str) -> Optional[OutputFormat]:
+        return cls._registry.get((name or "").strip())
+
+    @classmethod
+    def names(cls) -> List[str]:
+        return list(cls._registry.keys())
+
 
 class PromptAgent:
     def __init__(self, memory_entity: Memory, api_key: str, base_url: str, model_name: str):
@@ -21,11 +48,14 @@ class PromptAgent:
         self.memory = memory_entity
         self.client = MemoryClient(self.memory)
 
-    async def generate_prompt(self, task_description: str, arguments: dict, output_format: str, example: str = None) -> str:
+    async def generate_prompt(self, task_description: str, arguments: dict, output_format: Union[OutputFormat, dict], example: str = None) -> str:
         """
         task_description: 提示词的任务背景描述
         arguments: 提示词的参数列表，每个参数是一个字典，键为参数名，值为参数描述
-        output_format: 提示词的输出格式
+        output_format: 提示词的输出格式数据模型，包含：
+            - name: 格式名称（如 JSON、XML、自定义名）
+            - description: 格式的简要描述/补充说明
+            - details: 更详细的格式要求/说明
         example: 提示词示例
         """
         sys_prompt = r"""
@@ -154,18 +184,92 @@ class PromptAgent:
         3. 在其他部分不要包含任何<prompt>或<question>标签。
         """
         
+        sys_prompt_simple = r"""
+        ### 角色
+        - 你是一名优秀的Prompt工程师，擅长根据任务描述、参数列表和输出格式生成一个结构化的提示词。
+        
+        ### 任务
+        - 以任务描述为提示词的任务，并为参数插入留出位置、加入输出格式的要求，生成一个适合大模型理解的提示词。
+        
+        ### 技能
+        1. Prompt设计
+        - 了解LLM的技术原理和局限性，包括它的训练数据、构建方式等，以便更好地设计Prompt
+        - 具有丰富的自然语言处理经验，能够设计出符合语法、语义的高质量Prompt
+        
+        2. 询问
+        - 当你不确定某个信息时，请用<question></question>标签包裹问题，并询问用户，此时不要输出<prompt>标签
+        - 在询问用户时，每一个小问题为用户提供至少三个选项，让用户做选择题而不是简答题
+        - 在信息不完善的情况下（如你至少需要明白用户的任务场景、参数和输出格式（如果用户没有说参数或输出格式，请询问用户）），可以多进行询问
+        
+        ### 工作步骤
+        1. 分析需求: 识别用户的核心需求
+        2. 架构设计：按照提示词的结构，设计提示词的各个部分的核心内容
+        3. 细节补充：填充各个部分的内容，为参数插入留出位置（使用<arg></arg>标签包裹参数名）、加入输出格式的要求
+        4. 查漏补缺：思考有哪些点是模型需要额外注意的，比如大模型对任务的理解是否会有偏差等
+        4. 输出结果
+        
+        # 输出格式
+        按以下格式输出提示词：
+        <prompt>
+            # 角色：
+            角色描述
+            # 任务
+            任务描述（可以把参数放在这部分）
+            # 工作步骤
+            模型的工作流程
+            # 输出格式
+            模型的输出格式要求，根据用户要求来撰写
+        </prompt>
+        或
+        <question>
+            要向用户询问的问题
+        </question>
+        
+        ### 注意
+        - 在插入参数时，不需要在提示词中多个位置插入同一个参数，以免提示词过长
+        - 在插入参数时，不用特意强调“参数”这个概念，因为在使用的时候，会将实际值插入参数位置
+        """
         
         prompt = f"我需要一个用于{task_description}的提示词\n其中需要包含的参数有："
         for argument, desc in arguments.items():
             prompt += f"\n{argument} : {desc}"
-        prompt += f"\n输出格式需要为：{output_format}\n"
+        # 输出格式结构化描述（支持传入 Pydantic 模型或 dict）
+        # 支持：优先从注册表按名称获取；否则使用传入数据构建
+        if isinstance(output_format, OutputFormat):
+            fmt_model = output_format
+        else:
+            candidate = OutputFormat(**(output_format or {}))
+            reg_fmt = OutputFormatRegistry.get(candidate.name)
+            if reg_fmt:
+                merged_details = reg_fmt.details
+                if getattr(candidate, "details", ""):
+                    merged_details = (merged_details + "\n" + candidate.details) if merged_details else candidate.details
+                fmt_model = OutputFormat(
+                    name=reg_fmt.name,
+                    description=reg_fmt.description or candidate.description,
+                    details=merged_details,
+                )
+            else:
+                fmt_model = candidate
+
+        fmt = fmt_model.model_dump()
+        fmt_name = fmt.get("name", "")
+        fmt_desc = fmt.get("description", "")
+        fmt_details = fmt.get("details", "")
+        prompt += "\n输出格式：\n"
+        if fmt_name:
+            prompt += f"- 格式名称: {fmt_name}\n"
+        if fmt_desc:
+            prompt += f"- 格式描述: {fmt_desc}\n"
+        if fmt_details:
+            prompt += f"- 详细要求: {fmt_details}\n"
         if example:
             prompt += f"\n### 示例\n{example}\n"
         
         json_data = {
             "model": self.model_name,
             "messages": [
-                {"role": "system", "content": sys_prompt},
+                {"role": "system", "content": sys_prompt_simple},
                 {"role": "user", "content": prompt}
             ]
         }
@@ -183,8 +287,10 @@ class PromptAgent:
         
         if "<prompt>" in response:
             prompt = re.search(r'<prompt>(.*?)</prompt>', response, re.DOTALL).group(1)
+            prompt = prompt.replace("<arg>", "{")
+            prompt = prompt.replace("</arg>", "}")
             json_data["prompt"] = prompt
-            
+        
         if "<question>" in response:
             question = re.search(r'<question>(.*?)</question>', response, re.DOTALL).group(1)
             json_data["question"] = question
@@ -222,8 +328,7 @@ class PromptAgent:
         - 当你不确定某个信息时，请用<question></question>标签包裹问题，并询问用户，此时不要输出<prompt>标签
         - 在询问用户时，每一个小问题为用户提供至少三个选项，让用户做选择题而不是简答题
         - 在信息不完善的情况下（如你至少需要明白用户的任务场景、参数和输出格式（如果用户没有说参数或输出格式，请询问用户）），可以多进行询问
-        - 
-
+        
         ### 约束
         - 保持用户的原始意图和核心需求不变
         - 避免过度复杂化，保持简洁实用
@@ -236,7 +341,10 @@ class PromptAgent:
         - 输出必须包含优化建议部分
         
         ### 注意事项
-        - 参数是指提示词中包裹在{}中的内容
+        - 在插入参数的时候，使用<arg></arg>标签包裹参数名
+        - 如果提示词中原本有用花括号包裹的参数，也算作参数，将其按照要求进行修改，输出时改为用<arg></arg>标签包裹参数名
+        - 在插入参数时，不需要在提示词中多个位置插入同一个参数，以免提示词过长
+        - 在插入参数时，不用特意强调“参数”这个概念，因为在使用的时候，会将实际值插入参数位置
         
         ### 结果输出格式
         按以下形式输出最终的提示词，将其包裹在<prompt></prompt>中，或用<question></question>标签包裹问题并询问用户，例如：
@@ -250,6 +358,15 @@ class PromptAgent:
         
         在其他部分不要包含任何<prompt>或<question>标签。
         """
+        
+        sys_prompt_simple = r"""
+        ### 角色
+        - 你是一个专业的提示词修改专家，你的任务是根据用户修改要求修改提示词，并重点关注参数和输出格式的改变。
+        
+        ### 任务
+        - 根据修改要求修改提示词，确保修改后的提示词符合要求。
+        """
+        
         prompt = f"### 原始提示词\n{prompt}\n"
         prompt += f"### 修改要求\n{requirements}\n"
         
@@ -274,6 +391,8 @@ class PromptAgent:
         
         if "<prompt>" in response:
             prompt = re.search(r'<prompt>(.*?)</prompt>', response, re.DOTALL).group(1)
+            prompt = prompt.replace("<arg>", "{")
+            prompt = prompt.replace("</arg>", "}")
             json_data["prompt"] = prompt
             
         if "<question>" in response:
